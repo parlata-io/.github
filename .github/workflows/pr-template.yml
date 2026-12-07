@@ -1,0 +1,403 @@
+# The organization ruleset "default-branch"
+# runs this workflow in every repository it covers. A pull request passes when
+# its body fills the repository's pull request template, or this repository's
+# default when it has none. Every `##` heading the template holds outside an
+# HTML comment is a required section: the body has it, in the template's
+# order, with text of its own. The template's comments are guidance, so they
+# never count as that text, and a section a comment offers is optional.
+# Sections the template does not name are allowed. A pull request an app
+# opens, such as a Version PR, passes: its body is generated.
+#
+# A ruleset runs it only on opened, synchronize, reopened and merge_group, so
+# an edit to the body does not run it again: rerun the failed job instead. The
+# check reads the body through the API, so a rerun sees the edited text. The
+# workflow lives in this repository, so `gh run rerun` in another one fails
+# with 404; the REST endpoint for the run and the Re-run button both work.
+name: PR template
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  body:
+    name: PR template
+    # GitHub's smallest hosted runner, one vCPU, for public and private
+    # repositories alike: the check makes a few API calls.
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Check the body against the template
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXTRA_PATTERNS: ${{ secrets.PR_BODY_BLOCK_PATTERNS }}
+        with:
+          script: |
+            if (context.eventName !== 'pull_request') {
+              core.info('A merge group carries no body. Each of its pull requests passed this check.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const rerun =
+              `Edit the body, then rerun this run with the Re-run button on ` +
+              `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}, or with ` +
+              `\`gh api -X POST repos/${owner}/${repo}/actions/runs/${context.runId}/rerun\`. ` +
+              'An edit alone does not run it again.';
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+            if (pr.user.type === 'Bot') {
+              core.info(`${pr.user.login} is an app; its body is generated.`);
+              return;
+            }
+
+            // GitHub's single-template locations, then the organization default.
+            const places = ['.github/', '', 'docs/'].flatMap((dir) =>
+              ['pull_request_template.md', 'PULL_REQUEST_TEMPLATE.md'].map((name) => ({
+                owner,
+                repo,
+                path: dir + name,
+                ref: pr.base.ref,
+              })),
+            );
+
+            let template;
+            for (const place of places) {
+              try {
+                const { data } = await github.rest.repos.getContent(place);
+                template = { text: Buffer.from(data.content, 'base64').toString('utf8'), url: data.html_url };
+                break;
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            // The organization default lives in the public .github repository.
+            // A private repository's GITHUB_TOKEN cannot read another
+            // repository through the API, so fetch the file without a token.
+            if (!template) {
+              const path = `${owner}/.github/HEAD/.github/pull_request_template.md`;
+              const response = await fetch(`https://raw.githubusercontent.com/${path}`);
+              if (response.ok) {
+                template = {
+                  text: await response.text(),
+                  url: `${context.serverUrl}/${owner}/.github/blob/HEAD/.github/pull_request_template.md`,
+                };
+              } else if (response.status !== 404) {
+                throw new Error(`organization default template: HTTP ${response.status}`);
+              }
+            }
+            if (!template) {
+              core.setFailed('No pull request template found, in this repository or in the organization default.');
+              return;
+            }
+
+            // `##` sections outside code fences and HTML comments. A section keeps
+            // its text without comments, and its first comment as the template's guidance.
+            const sections = (text) => {
+              const found = [];
+              let fence = false;
+              let comment = false;
+              for (const line of text.split(/\r?\n/)) {
+                let visible = '';
+                let note = '';
+                for (let rest = line; rest; ) {
+                  const mark = rest.indexOf(comment ? '-->' : '<!--');
+                  const part = mark < 0 ? rest : rest.slice(0, mark);
+                  if (comment) note += part;
+                  else visible += part;
+                  if (mark < 0) break;
+                  rest = rest.slice(mark + (comment ? 3 : 4));
+                  comment = !comment;
+                }
+                if (!comment && !note && /^\s*(```|~~~)/.test(visible)) fence = !fence;
+                const heading = !fence && /^##\s+(.+?)\s*#*\s*$/.exec(visible);
+                if (heading) {
+                  found.push({ title: heading[1].toLowerCase(), name: heading[1], lines: [], guidance: [] });
+                } else if (found.length) {
+                  const section = found[found.length - 1];
+                  section.lines.push(visible);
+                  if (note.trim()) section.guidance.push(note.trim());
+                }
+              }
+              return found;
+            };
+
+            const body = sections(pr.body ?? '');
+            const problems = [];
+            let at = 0;
+            let previous;
+            for (const want of sections(template.text)) {
+              const hint = want.guidance.length ? ` The template asks for: ${want.guidance[0]}` : '';
+              const index = body.findIndex((have, i) => i >= at && have.title === want.title);
+              if (index < 0) {
+                const earlier = body.findIndex((have) => have.title === want.title);
+                if (earlier >= 0) {
+                  problems.push(`Move "## ${want.name}" after "## ${previous}", the template's order.`);
+                } else {
+                  const place = previous ? `after "## ${previous}"` : 'as the first section';
+                  problems.push(`Add a "## ${want.name}" section ${place}.${hint}`);
+                }
+              } else {
+                at = index + 1;
+                if (!body[index].lines.join('\n').trim()) {
+                  problems.push(`Write the "## ${want.name}" section: it holds no text outside comments.${hint}`);
+                }
+              }
+              previous = want.name;
+            }
+
+            const extraPatterns = (process.env.EXTRA_PATTERNS || '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .map((pattern) => new RegExp(pattern, 'i'));
+            if (extraPatterns.length) {
+              if (extraPatterns.some((re) => re.test(pr.title ?? ''))) {
+                problems.push('Remove disallowed boilerplate text from the pull request title.');
+              }
+              const rawLines = (pr.body ?? '').split(/\r?\n/);
+              for (let i = 0; i < rawLines.length; i += 1) {
+                if (extraPatterns.some((re) => re.test(rawLines[i]))) {
+                  problems.push(`Remove disallowed boilerplate text from line ${i + 1}.`);
+                }
+              }
+            }
+
+            if (problems.length) {
+              for (const problem of problems) core.error(problem);
+              await core.summary
+                .addRaw(`This pull request body does not follow the [pull request template](${template.url}).\n\n`)
+                .addList(problems)
+                .addRaw(`${rerun}\n`)
+                .write();
+              core.setFailed(
+                `This pull request body does not follow the template at ${template.url}: ` +
+                  `${problems.length} ${problems.length === 1 ? 'issue' : 'issues'} to fix. ${rerun}`,
+              );
+            } else {
+              core.info(`The body follows the template at ${template.url}.`);
+            }
+
+
+  # Lints the title and body with hakkiri and the ProseStyle and
+  # PullRequestStyle packages. The check run "PR prose findings" lists every
+  # alert: it fails on an error, is neutral on warnings and suggestions, and
+  # passes on none. This job fails on an error only.
+  prose:
+    name: PR prose
+    # The same runner as the template check: hakkiri and a few API calls.
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      # The "PR prose findings" check run.
+      checks: write
+    env:
+      HAKKIRI_VERSION: 0.1.3
+      # hakkiri_0.1.3_linux_x64.tar.gz release digest.
+      HAKKIRI_SHA256: d2b804cec4123539e132b353c434cab674c3df02dea115817c107f1bae98f1be
+      PROSE_STYLE_TAG: v0.0.21
+      PROSE_STYLE_SHA256: dd25b21c9cd134a6a1aaacdd41823b01430d1649f9ecfc89e39b393be4d7bc48
+      PULL_REQUEST_STYLE_SHA256: f84fc6341789e9ad2b4decc25bd26891ba0ef5e7d15d50ea5223f626a58ed037
+    steps:
+      # A merge group carries no title or body, and an app's text is generated.
+      - name: Skip a merge group or an app
+        id: scope
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        run: echo "lint=true" >> "$GITHUB_OUTPUT"
+      - name: Install hakkiri
+        if: steps.scope.outputs.lint
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/hakkiri.tar.gz" \
+            "https://github.com/victor-software-house/hakkiri/releases/download/v${HAKKIRI_VERSION}/hakkiri_${HAKKIRI_VERSION}_linux_x64.tar.gz"
+          echo "${HAKKIRI_SHA256}  $RUNNER_TEMP/hakkiri.tar.gz" | sha256sum --check --quiet -
+          tar -xzf "$RUNNER_TEMP/hakkiri.tar.gz" -C "$RUNNER_TEMP" hakkiri
+      - name: Check the title and body
+        if: steps.scope.outputs.lint
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const dir = path.join(process.env.RUNNER_TEMP, 'prose');
+            fs.mkdirSync(path.join(dir, '.ctl'), { recursive: true });
+
+            // Read through the API, so a rerun sees an edited title or body.
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+
+            const base = `https://github.com/victor-software-house/prose-style/releases/download/${process.env.PROSE_STYLE_TAG}`;
+            fs.writeFileSync(
+              path.join(dir, '.ctl', 'hakkiri.yaml'),
+              [
+                'level: suggestion',
+                'packages:',
+                `  - url: ${base}/ProseStyle.zip`,
+                `    sha256: ${process.env.PROSE_STYLE_SHA256}`,
+                `  - url: ${base}/PullRequestStyle.zip`,
+                `    sha256: ${process.env.PULL_REQUEST_STYLE_SHA256}`,
+                '',
+              ].join('\n'),
+            );
+
+            const entities = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#x27': "'" };
+            const decode = (s) => s.replace(/&(amp|lt|gt|quot|#39|#x27);/g, (_, e) => entities[e]);
+            const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+            // Writes each reference GitHub turns into a link, such as #12,
+            // owner/repo#12, an autolinked VER-117 or @someone, as a Markdown
+            // link, so the rules read it as one. A reference GitHub leaves as
+            // text stays bare, and so do a pasted URL and text in code, in a
+            // link or in an HTML tag.
+            const linkify = async (text) => {
+              if (!text.trim()) return text;
+              const { data: html } = await github.rest.markdown.render({
+                text,
+                mode: 'gfm',
+                context: `${owner}/${repo}`,
+              });
+              const links = new Map();
+              for (const [, href, label] of html.matchAll(/<a\s[^>]*?href="([^"]+)"[^>]*>([^<]+)<\/a>/g)) {
+                const name = decode(label).trim();
+                if (name && !/^[a-z]+:\/\//i.test(name) && decode(href) !== name) links.set(name, decode(href));
+              }
+              if (!links.size) return text;
+              const names = [...links.keys()].sort((a, b) => b.length - a.length).map(escape);
+              const bare = new RegExp(`(?<![\\w/\\[-])(${names.join('|')})(?![\\w-])`, 'g');
+              const link = (part) => part.replace(bare, (name) => `[${name}](${links.get(name)})`);
+              const kept = /(`+)[\s\S]*?\1|!?\[[^\]]*\]\([^)]*\)|\[[^\]]*\]\[[^\]]*\]|<[^>\n]+>/g;
+              let fence = null;
+              return text
+                .split('\n')
+                .map((line) => {
+                  const mark = /^\s*(`{3,}|~{3,})/.exec(line);
+                  if (fence) {
+                    if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length) fence = null;
+                    return line;
+                  }
+                  if (mark) {
+                    fence = mark[1];
+                    return line;
+                  }
+                  let out = '';
+                  let at = 0;
+                  for (const m of line.matchAll(kept)) {
+                    out += link(line.slice(at, m.index)) + m[0];
+                    at = m.index + m[0].length;
+                  }
+                  return out + link(line.slice(at));
+                })
+                .join('\n');
+            };
+
+            const files = { 'title.pr-title': 'title', 'body.pr-body': 'body' };
+            // A title cannot contain a link, and by house convention it ends with
+            // the queue rows it closes, as in `fix: keep a comma (VER-117)`.
+            // Those trailing ids read as code; a bare id elsewhere stays an error.
+            const subject = pr.title.replace(
+              /\(((?:[A-Z][A-Z0-9]{1,6}-\d+)(?:,\s*[A-Z][A-Z0-9]{1,6}-\d+)*)\)\s*$/,
+              (_, ids) => `(${ids.split(/,\s*/).map((id) => `\`${id}\``).join(', ')})`,
+            );
+            fs.writeFileSync(path.join(dir, 'title.pr-title'), `${await linkify(subject)}\n`);
+            fs.writeFileSync(path.join(dir, 'body.pr-body'), `${await linkify((pr.body ?? '').replace(/\r\n/g, '\n'))}\n`);
+
+            const hakkiri = path.join(process.env.RUNNER_TEMP, 'hakkiri');
+            const cacheDir = path.join(process.env.RUNNER_TEMP, 'hakkiri-cache');
+            const run = await exec.getExecOutput(
+              hakkiri,
+              [
+                'check',
+                '--format',
+                'json',
+                '--cache-dir',
+                cacheDir,
+                '--config',
+                path.join(dir, '.ctl', 'hakkiri.yaml'),
+                ...Object.keys(files),
+              ],
+              {
+                cwd: dir,
+                ignoreReturnCode: true,
+                silent: true,
+              },
+            );
+            let report;
+            try {
+              report = JSON.parse(run.stdout || '{}');
+            } catch {
+              report = null;
+            }
+            const failures = Array.isArray(report?.failures) ? report.failures : [];
+            if (!report || !Array.isArray(report.alerts) || failures.length || ![0, 1].includes(run.exitCode)) {
+              const detail = failures.length
+                ? failures.map((f) => `${f.path ?? f.config ?? 'config'}: ${f.message}`).join('; ')
+                : run.stderr || run.stdout || `exit ${run.exitCode}`;
+              core.setFailed(`hakkiri did not run: ${detail}`);
+              return;
+            }
+
+            const order = { error: 0, warning: 1, suggestion: 2 };
+            const alerts = report.alerts
+              .map((a) => ({
+                where: files[path.basename(a.path)] === 'title' ? 'title' : `body line ${a.line}`,
+                level: a.level,
+                rule: a.rule,
+                message: a.message,
+              }))
+              .sort((a, b) => order[a.level] - order[b.level]);
+            const count = (level) => alerts.filter((a) => a.level === level).length;
+            const errors = count('error');
+            const warnings = count('warning');
+            const suggestions = count('suggestion');
+
+            for (const a of alerts) {
+              const line = `${a.where}: ${a.message} (${a.rule})`;
+              if (a.level === 'error') core.error(line);
+              else if (a.level === 'warning') core.warning(line);
+              else core.notice(line);
+            }
+
+            const cell = (s) => s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
+            const table = alerts.length
+              ? [
+                  '| Where | Level | Rule | Message |',
+                  '|:--|:--|:--|:--|',
+                  ...alerts.map((a) => `| ${a.where} | ${a.level} | \`${a.rule}\` | ${cell(a.message)} |`),
+                ].join('\n')
+              : 'No alerts.';
+            const title = alerts.length
+              ? `${errors} errors, ${warnings} warnings, ${suggestions} suggestions`
+              : 'No alerts';
+            const help =
+              `After an edit to the title or body, rerun this run with the Re-run button on ` +
+              `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}, or with ` +
+              `\`gh api -X POST repos/${owner}/${repo}/actions/runs/${context.runId}/rerun\`. ` +
+              'An edit alone does not run it again.';
+            const summary = `${table}\n\n${help}\n`;
+
+            await github.rest.checks.create({
+              owner,
+              repo,
+              name: 'PR prose findings',
+              head_sha: pr.head.sha,
+              status: 'completed',
+              conclusion: errors ? 'failure' : alerts.length ? 'neutral' : 'success',
+              output: { title, summary: summary.slice(0, 65000) },
+            });
+            await core.summary.addRaw(summary).write();
+
+            if (errors) {
+              core.setFailed(`${title} in the title or body. ${help}`);
+            }
